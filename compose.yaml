@@ -1,0 +1,294 @@
+# SPDX-FileCopyrightText: 2026 UltimateTunes contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# UltimateTunes server. The settings go in a `.env` file next to this one (see .env.example) and the
+# secrets in ./secrets (see README.md). Migrations run first (`migrate`), then the api and the worker.
+# Never forward port 8044 on your router: publish it through Tailscale or a reverse proxy.
+
+x-hardening: &hardening
+  image: ghcr.io/alforjadigital/ultimatetunes-server:${UT_VERSION:?set UT_VERSION}
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  tmpfs: [/tmp]
+  # Bounds a fork bomb or a runaway tool (threads of the download tools count here too).
+  pids_limit: 512
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options: {max-size: 10m, max-file: "3"}
+
+services:
+  migrate:
+    <<: *hardening
+    command: ["migrate"]
+    restart: "no"
+    volumes: [data:/data]
+
+  api:
+    <<: *hardening
+    command: ["api"]
+    # The api never runs anything from /tmp (only Python's spooled upload files may land
+    # there): no exec, no setuid, and a size cap. The worker keeps the plain tmpfs of the
+    # anchor: yt-dlp and Deno get their HOME/TMPDIR under it.
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=64m"]
+    environment:
+      # Behind `tailscale serve` or Caddy on the host, clients reach the api through Docker's
+      # port publishing: set the proxy's address as the container sees it, the single bridge
+      # gateway (e.g. 172.18.0.1/32, never a whole range: other containers could then claim
+      # any client address), so `/admin`, `/readyz` and the per-IP limits see the real client.
+      # Empty: no proxy is trusted and `/admin` refuses proxied requests.
+      UT_TRUSTED_PROXIES: ${UT_TRUSTED_PROXIES:-}
+      # The worker reaches the api only over `internal`: callers from there never get `/admin`
+      # or the `/readyz` detail. Keep it equal to the subnet below.
+      # Both of the worker's networks: `internal`, and `egress`, from which it could reach the
+      # host's Caddy or a LAN-published UT_BIND.
+      UT_WORKER_NETWORKS: ${UT_INTERNAL_SUBNET:-10.213.44.0/24},${UT_EGRESS_SUBNET:-10.213.45.0/24}
+      # Connection limits (settings.py): past UT_LIMIT_CONCURRENCY connections uvicorn answers
+      # 503; idle keep-alive connections close after UT_KEEPALIVE_TIMEOUT_S.
+      UT_LIMIT_CONCURRENCY: ${UT_LIMIT_CONCURRENCY:-128}
+      UT_KEEPALIVE_TIMEOUT_S: ${UT_KEEPALIVE_TIMEOUT_S:-5}
+      # The only host notification credentials go to (required with them; empty: none).
+      UT_NOTIFY_HOST: ${UT_NOTIFY_HOST:-}
+      # The internal worker API (8045) listens only on the api's pinned address on `internal`,
+      # so nothing on the api's other networks (`default`, a reverse proxy's shared network)
+      # can even connect to it. The client port (8044) still listens everywhere.
+      UT_INTERNAL_HOST: ${UT_API_INTERNAL_ADDRESS:-10.213.44.250}
+      UT_IPOD_DERIVED_DIR: /ipod-derived
+      UT_IPOD_DERIVED_BUDGET_BYTES: ${UT_IPOD_DERIVED_BUDGET_BYTES:-10737418240}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    # Idle about 60-120 MiB; the rest bounds request bodies held at once
+    # (UT_LIMIT_CONCURRENCY x at most 1-4 MiB) and SQLite's page cache.
+    mem_limit: 768m
+    cpus: 2.0
+    ulimits:
+      nofile: {soft: 4096, hard: 4096}
+    # Only the client port is published. The internal worker API listens on 8045
+    # (UT_INTERNAL_PORT), reachable from the worker over the Docker networks, never published.
+    ports: ["${UT_BIND:-127.0.0.1:8044}:8044"]
+    volumes:
+      - data:/data
+      - ${UT_MUSIC_PATH:?set UT_MUSIC_PATH}:/music
+      - staging:/staging
+      # The derived AAC copies for iPods: the api serves and evicts them.
+      - ipod_derived:/ipod-derived
+    secrets:
+      - source: worker_token
+        # pydantic-settings reads /run/secrets/<env name>, prefix included.
+        target: ut_worker_token
+      - source: admin_session_secret
+        # Signs admin panel sessions (32+ random characters); without it sessions die on restart.
+        target: ut_admin_session_secret
+      # First start only (optional): create ./secrets/bootstrap_admin_password, uncomment this
+      # and the secret below, set UT_BOOTSTRAP_ADMIN_USERNAME, start once, then remove all three
+      # and the file (the api warns while it is still set). Never put the password in .env.
+      # - source: bootstrap_admin_password
+      #   target: ut_bootstrap_admin_password
+      # Optional: an ntfy access token for a notification server that requires login.
+      # Uncomment with the secret below, and set
+      # UT_NOTIFY_HOST in .env to the ntfy host name (required: the token goes only there).
+      # - source: notify_token
+      #   target: ut_notify_token
+      # Optional: enables TOTP two-factor authentication on the password logins.
+      # Create ./secrets/totp_encryption_key with a Fernet key and uncomment this and the secret
+      # below: python -c "from cryptography.fernet import Fernet;print(Fernet.generate_key().decode())"
+      # - source: totp_encryption_key
+      #   target: ut_totp_encryption_key
+      # Optional: enables the YouTube cookies the admin/app uploads to be stored encrypted.
+      # Create ./secrets/ytdlp_cookies_key
+      # with its own Fernet key (same command as above) and uncomment this and the secret below.
+      # - source: ytdlp_cookies_key
+      #   target: ut_ytdlp_cookies_key
+    networks:
+      default: {}
+      internal:
+        # Pinned (UT_INTERNAL_HOST above). High in the subnet, away from the addresses Docker
+        # hands out in order; keep it inside UT_INTERNAL_SUBNET.
+        ipv4_address: ${UT_API_INTERNAL_ADDRESS:-10.213.44.250}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8044/readyz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  # Optional second worker that only makes the iPod copies (`COMPOSE_PROFILES=ipod`), so that
+  # they do not wait for the downloads. Leave `UT_IPOD_DERIVE_ENABLED` unset for `worker` then.
+  # It needs no way out to the Internet: only `internal`, to reach the api.
+  copies:
+    <<: *hardening
+    profiles: [ipod]
+    command: ["worker"]
+    mem_limit: 768m
+    cpus: 1.0
+    ulimits:
+      nofile: {soft: 1024, hard: 1024}
+    depends_on:
+      api:
+        condition: service_healthy
+    volumes:
+      - ${UT_MUSIC_PATH:?set UT_MUSIC_PATH}:/music:ro
+      - staging:/staging
+      - ipod_derived:/ipod-derived
+    environment:
+      UT_WORKER_DOWNLOADS: "false"
+      UT_IPOD_DERIVE_ENABLED: "true"
+      UT_IPOD_DERIVED_DIR: /ipod-derived
+      UT_API_URL: http://api:8045
+    secrets:
+      - source: worker_token
+        target: ut_worker_token
+    networks: [internal]
+
+  worker:
+    <<: *hardening
+    command: ["worker"]
+    # Idle it runs no tool; a job adds yt-dlp (~65 MB) and, on the fallback client, a short-lived
+    # Deno process (~330 MB).
+    mem_limit: 768m
+    cpus: 2.0
+    ulimits:
+      nofile: {soft: 1024, hard: 1024}
+    depends_on:
+      api:
+        condition: service_healthy
+    volumes:
+      - ${UT_MUSIC_PATH:?set UT_MUSIC_PATH}:/music
+      - staging:/staging
+      - ytdlp:/opt/ytdlp
+      - ipod_derived:/ipod-derived
+    environment:
+      # Derived AAC copies for iPods: off until the admin turns it on.
+      UT_IPOD_DERIVE_ENABLED: ${UT_IPOD_DERIVE_ENABLED:-false}
+      UT_IPOD_DERIVED_DIR: /ipod-derived
+      # The api's internal listener (UT_INTERNAL_PORT), not the client port. `api` resolves to
+      # its address on `internal`, the only network the worker shares with it.
+      UT_API_URL: http://api:8045
+      # Optional PO token provider: empty, yt-dlp loads no plugin (as before). With the
+      # `pot` profile on, set it to http://bgutil:4416 in .env (the provider's name on `pot`).
+      UT_YTDLP_POT_PROVIDER_URL: ${UT_YTDLP_POT_PROVIDER_URL:-}
+      # Optional fallback YouTube cookies file. The admin panel's encrypted
+      # store is the primary path; this points yt-dlp at
+      # a cookies.txt secret for ops who prefer a file. Uncomment with the secret below. Unset:
+      # no cookies from a file (as before). yt-dlp rewrites it, so the worker copies it per
+      # download and never touches the read-only secret directly.
+      # UT_YTDLP_COOKIES_FILE: /run/secrets/ut_ytdlp_cookies
+      # yt-dlp player clients. Empty keeps the worker's default (web_safari,tv, tuned for
+      # the `pot` provider above). Override in .env if downloads 403/skip or you run no provider,
+      # e.g. UT_YTDLP_PLAYER_CLIENTS=default.
+      UT_YTDLP_PLAYER_CLIENTS: ${UT_YTDLP_PLAYER_CLIENTS:-}
+    secrets:
+      - source: worker_token
+        # pydantic-settings reads /run/secrets/<env name>, prefix included.
+        target: ut_worker_token
+      # Optional: a YouTube cookies.txt exported from a THROWAWAY account.
+      # Uncomment this, the top-level secret, and UT_YTDLP_COOKIES_FILE above. Mounted
+      # read-only; the worker copies it to a private 0600 temp per download and never rewrites
+      # the secret in place. The content is an account credential: keep the file mode 600.
+      # - source: ytdlp_cookies
+      #   target: ut_ytdlp_cookies
+    # `internal` reaches the api; `egress` is its own way out (yt-dlp to www.youtube.com,
+    # MusicBrainz, Cover Art Archive, GitHub), so the worker shares no other network with the api.
+    # `pot` reaches the optional PO token provider (nothing else is on it without the profile).
+    networks: [egress, internal, pot]
+
+  # Optional PO token provider for yt-dlp, off unless the `pot` profile is enabled
+  # (COMPOSE_PROFILES=pot). The bgutil HTTP server (GPL-3.0) mints YouTube proof-of-origin tokens
+  # with BotGuard; the worker's yt-dlp plugin (pinned in the image, same version) asks it for one.
+  # It has no authentication, so it listens only on its pinned address on `pot`, which only the
+  # worker shares: nothing published, never on the api's networks. Through `egress` it reaches
+  # www.youtube.com, www.google.com and jnn-pa.googleapis.com (BotGuard).
+  pot-provider:
+    # Upstream 2.0.2 (Deno flavour), pinned by digest: the same version as the plugin
+    # inside the server image, so change it only with a new release. Not the Node
+    # flavour: its Node 26.10.0 has the Brotli decoder RCE CVE-2026-111497 ("Node2Shell"), while
+    # Deno decodes Brotli with a Rust crate instead of the affected C library.
+    image: docker.io/brainicism/bgutil-ytdlp-pot-provider:2.0.2-deno@sha256:addc137188b8f2be54b17bb0a919a3847cd417d143162e74d2fe9b410e586bcd
+    profiles: [pot]
+    # The image's own non-root `deno` user.
+    user: "1993:1993"
+    init: true
+    command: ["--host", "${UT_POT_PROVIDER_ADDRESS:-10.213.47.250}", "--port", "4416"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=64m"]
+    # Deno, jsdom and the BotGuard VM: about 95 MiB idle, 105 MiB after minting (measured).
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 128
+    ulimits:
+      nofile: {soft: 1024, hard: 1024}
+    restart: unless-stopped
+    # Upstream always prints the BotGuard integrity token it mints (IP-bound, about 12 h): keep
+    # little of its log on disk and never ship it anywhere.
+    logging:
+      driver: json-file
+      options: {max-size: 1m, max-file: "2"}
+    healthcheck:
+      test: ["CMD", "deno", "eval", "fetch('http://${UT_POT_PROVIDER_ADDRESS:-10.213.47.250}:4416/ping').then(r => Deno.exit(r.ok ? 0 : 1), () => Deno.exit(1))"]
+      interval: 60s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      egress: {}
+      pot:
+        ipv4_address: ${UT_POT_PROVIDER_ADDRESS:-10.213.47.250}
+        # The name the worker uses (http://bgutil:4416). Unlike `pot-provider`, which Docker may
+        # resolve to the address on `egress` (where nothing listens), it exists only on `pot`.
+        aliases: [bgutil]
+
+secrets:
+  worker_token:
+    file: ./secrets/worker_token
+  admin_session_secret:
+    file: ./secrets/admin_session_secret
+  # bootstrap_admin_password:
+  #   file: ./secrets/bootstrap_admin_password
+  # notify_token:
+  #   file: ./secrets/notify_token
+  # totp_encryption_key:
+  #   file: ./secrets/totp_encryption_key
+  # YouTube cookies. The key encrypts
+  # the cookies the admin/app uploads; required to enable the feature, fail-closed without it
+  # (`openssl rand -base64 32` → a urlsafe Fernet key). `ytdlp_cookies` is the optional file
+  # fallback (one cookies.txt, mode 600); the admin/app store is the primary path.
+  # ytdlp_cookies_key:
+  #   file: ./secrets/ytdlp_cookies_key
+  # ytdlp_cookies:
+  #   file: ./secrets/ytdlp_cookies
+
+networks:
+  internal:
+    internal: true
+    # Pinned so the api can refuse `/admin` to it (UT_WORKER_NETWORKS). Change it with
+    # UT_INTERNAL_SUBNET if it overlaps one of your networks.
+    ipam:
+      config:
+        - subnet: ${UT_INTERNAL_SUBNET:-10.213.44.0/24}
+  egress:
+    # Pinned so the api can refuse `/admin` to it too (UT_WORKER_NETWORKS): from here the worker
+    # could reach the host (Caddy, a LAN-published UT_BIND). Block this bridge from your LAN on
+    # the host firewall.
+    ipam:
+      config:
+        - subnet: ${UT_EGRESS_SUBNET:-10.213.45.0/24}
+    # A fixed interface name for those firewall rules.
+    driver_opts:
+      com.docker.network.bridge.name: ut-egress
+  pot:
+    # Worker <-> optional PO token provider only, no route out. Pinned so the provider listens
+    # on one fixed address (UT_POT_PROVIDER_ADDRESS, inside this subnet) and not on `egress`.
+    internal: true
+    ipam:
+      config:
+        - subnet: ${UT_POT_SUBNET:-10.213.47.0/24}
+
+volumes:
+  data:
+  staging:
+  ytdlp:
+  ipod_derived:
