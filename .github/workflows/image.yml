@@ -1,0 +1,167 @@
+# SPDX-FileCopyrightText: 2026 UltimateTunes contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# The server image. The source arrives here with each version of UltimateTunes, with its tag:
+# - Tag vX.Y.Z: scans the server and its image, publishes the image for amd64 and arm64 with its proof of
+#   origin and the iPod helper, and then points .env.example to it. If a scan fails, nothing comes out.
+# - Every week and by hand: only the scans. A vulnerability can be published without a change here.
+name: Image
+
+on:
+  push:
+    tags: ["v*"]
+  schedule:
+    - cron: "41 5 * * 2"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/alforjadigital/ultimatetunes-server
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The stack with a fake YouTube: it has to start and be healthy before the scan.
+      - name: ZAP against the test stack
+        run: tools/zap-baseline.sh build/zap
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: zap
+          path: build/zap/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Known vulnerabilities in the image
+        if: ${{ !cancelled() }}
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ultimatetunes-server:test
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+
+  publish:
+    needs: scan
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+      # Signed build provenance (Sigstore, through GitHub's attestation API).
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Version
+        id: version
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: server/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:${{ steps.version.outputs.version }}
+            ${{ env.IMAGE }}:latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.version.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.licenses=GPL-3.0-or-later
+          provenance: true
+          sbom: true
+
+      # Says, signed by GitHub, that this workflow built the image from this repository. It is kept
+      # next to the image too, so that it can be checked before the image is deployed.
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+
+  # The iPod helper: a Python wheel that tools/install-ipod.sh downloads from the release.
+  helper:
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+
+      - name: Build, try and publish the wheel
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          uv build --wheel --out-dir "$RUNNER_TEMP/wheel" ipod
+          cd "$RUNNER_TEMP/wheel"
+          wheel="ultimatetunes_ipod-$version-py3-none-any.whl"
+          uv venv "$RUNNER_TEMP/smoke"
+          uv pip install --python "$RUNNER_TEMP/smoke" "./$wheel"
+          "$RUNNER_TEMP/smoke/bin/ultimatetunes-ipod" --help
+          sha256sum "$wheel" > "$wheel.sha256"
+          gh release create "$GITHUB_REF_NAME" "$wheel" "$wheel.sha256" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "UltimateTunes server $version" \
+            --notes "Image: \`$IMAGE:$version\`. The wheel is the iPod helper: see docs/ipod-guide.md."
+
+  # Only once the image exists: who updates never finds a version without its image.
+  point:
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+
+      - name: Point .env.example to the new version
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          sed -i "s/^UT_VERSION=.*/UT_VERSION=$version/" .env.example
+          grep -qx "UT_VERSION=$version" .env.example
+          git diff --quiet && exit 0
+          git -c user.name="UltimateTunes release" -c user.email="noreply@github.com" commit -qam "Version $version"
+          git push -q origin HEAD:main

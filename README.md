@@ -3,7 +3,8 @@
 Personal music server for the UltimateTunes app and other OpenSubsonic players, ready to run with
 Docker Compose.
 
-This repository holds the installation files. Problems and questions are welcome in its issues.
+This repository holds the installation files and the source of the server, which arrives with each version.
+Problems and questions are welcome in its issues.
 
 - Image: `ghcr.io/alforjadigital/ultimatetunes-server` (amd64 and arm64), no sign-in needed
 - Needs: Docker with Compose, and HTTPS in front (`tailscale serve` or a reverse proxy)
@@ -56,6 +57,27 @@ docker compose pull && docker compose up -d
 
 If you used `ghcr.io/qtekfun/ultimatetunes-server` before, only the image name changes. Keep the same
 folder and `.env`, so that Docker uses the same volumes.
+
+## API keys
+
+Each device signs in with a key of its own, made in `/admin`: it can be revoked without changing the
+password. Players that ask for a user name and a password need one that supports OpenSubsonic API keys.
+
+## iPod nano
+
+An iPod nano 6 or 7 can be synced from the browser or with a small helper: see
+[docs/ipod-guide.md](docs/ipod-guide.md).
+
+## Check or build the image yourself
+
+GitHub builds the image here ([image.yml](.github/workflows/image.yml)) and signs which commit it came from:
+
+```sh
+gh attestation verify oci://ghcr.io/alforjadigital/ultimatetunes-server:X.Y.Z --repo alforjadigital/ultimatetunes-server
+docker build -f server/Dockerfile -t ultimatetunes-server .   # your own build
+```
+
+The check works from version 1.0.0 on.
 
 ## License
 
