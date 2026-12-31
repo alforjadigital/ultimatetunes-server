@@ -47,12 +47,9 @@ jobs:
 
       - name: Known vulnerabilities in the image
         if: ${{ !cancelled() }}
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          image-ref: ultimatetunes-server:test
-          severity: CRITICAL,HIGH
-          ignore-unfixed: true
-          exit-code: "1"
+        run: |
+          sudo tools/ci/install-tools.sh grype trivy
+          tools/security/scan-image.sh ultimatetunes-server:test
 
   publish:
     needs: scan
