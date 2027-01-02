@@ -42,6 +42,14 @@ jobs:
           ref: ${{ env.TAG }}
           persist-credentials: false
 
+      # The image carries this package too, so it is tried before anything is published.
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+
+      - name: The iPod helper starts
+        run: uv run --no-dev --project ipod ultimatetunes-ipod --help
+
       # The stack with a fake YouTube: it has to start and be healthy before the scan.
       - name: ZAP against the test stack
         run: tools/zap-baseline.sh build/zap
