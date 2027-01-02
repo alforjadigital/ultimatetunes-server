@@ -15,7 +15,7 @@
 # scan could not run. The stack is always removed afterwards.
 set -uo pipefail
 
-# Renovate keeps it up to date, digest included.
+# The version and its digest change together, by hand.
 ZAP_IMAGE=zaproxy/zap-stable:2.17.0@sha256:7aaa659b0d43078febd82e29bad112285c370727e86ab8340444220e17d9f0d2
 SPIDER_MINUTES=${ZAP_SPIDER_MINUTES:-2}
 
