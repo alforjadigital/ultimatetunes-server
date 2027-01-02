@@ -4,10 +4,11 @@
 # The server image. The source arrives here with each version of UltimateTunes, with its tag:
 # - Tag vX.Y.Z: scans the server and its image, publishes the image for amd64 and arm64 with its proof of
 #   origin and the iPod helper, and then points .env.example to it. If a scan fails, nothing comes out.
-# - Every week and by hand: only the scans. A vulnerability can be published without a change here.
+# - Pull requests, every week and by hand: only the scans. A vulnerability can be published without a change here.
 name: Image
 
 on:
+  pull_request:
   push:
     tags: ["v*"]
   schedule:
@@ -162,3 +163,21 @@ jobs:
           git diff --quiet && exit 0
           git -c user.name="UltimateTunes release" -c user.email="noreply@github.com" commit -qam "Version $version"
           git push -q origin HEAD:main
+
+  # No branch rule asks for checks here, so the merge waits for them in this workflow.
+  merge:
+    name: merge Dependabot
+    needs: scan
+    if: github.event_name == 'pull_request' && github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Merge what has just passed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.html_url }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: gh pr merge --merge --match-head-commit "$HEAD" "$PR"
