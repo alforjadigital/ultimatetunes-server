@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: 2026 UltimateTunes contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+# The server image is built from the repository root (it needs VERSION and the migrations).
+# Allowlist: only what server/Dockerfile copies.
+*
+!VERSION
+!server/pyproject.toml
+!server/uv.lock
+!server/src
+!server/docker/fetch.py
+!server/docker/check_plugin.py
+!server/docker/tools.sh
+!server/docker/yt-dlp-public.key
+!server/docker/ipod_web.py
+!ipod/src/ultimatetunes_ipod
+!contracts/db/migrations
+**/__pycache__
